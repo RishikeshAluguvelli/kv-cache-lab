@@ -1,0 +1,7 @@
+torch>=2.4
+transformers>=4.49
+accelerate
+numpy
+matplotlib
+# Section 5 only (large install; also installable from inside the notebook):
+# vllm
