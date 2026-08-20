@@ -19,10 +19,10 @@ read one row of logits. With the cache, each step processes exactly one token:
 
 | Context | Uncached | Cached | Speedup |
 |--------:|---------:|-------:|--------:|
-| 512   | 26.9 ms/tok  | 13.2 ms/tok | 2.0× |
-| 1024  | 37.8 ms/tok  | 12.7 ms/tok | 3.0× |
-| 2048  | 64.1 ms/tok  | 12.8 ms/tok | 5.0× |
-| 4096  | 127.8 ms/tok | 12.7 ms/tok | **10.0×** |
+| 512   | 27.1 ms/tok  | 13.6 ms/tok | 2.0× |
+| 1024  | 37.9 ms/tok  | 13.1 ms/tok | 2.9× |
+| 2048  | 65.3 ms/tok  | 13.2 ms/tok | 5.0× |
+| 4096  | 130.3 ms/tok | 13.2 ms/tok | **9.9×** |
 
 ![Per-token latency, cached vs uncached](latency_benchmark.png)
 
@@ -87,19 +87,42 @@ just the rotation:
 1. **Randomize** — $y = Rx$ with a random orthogonal transform, making the coordinates of
    any input vector approximately i.i.d. Gaussian;
 2. **Quantize optimally for that known distribution** — a per-coordinate **Lloyd–Max
-   codebook for N(0,1)** (codewords = conditional means; the notebook derives them and
-   recovers the theoretical values, e.g. ±0.798 at 1 bit), scaled by the stored per-vector
-   norm. This is *TurboQuant-MSE*, the paper's **value** quantizer — and it repairs the
-   1–3-bit regime where a uniform grid fails;
+   codebook for N(0,1)**, scaled by the stored per-vector norm. This is *TurboQuant-MSE*,
+   the paper's **value** quantizer;
 3. **Debias inner products with a QJL residual sketch** — MSE-optimal dequantization is a
    conditional mean, which *shrinks* every attention logit ⟨q, k̂⟩ toward zero. For
    **keys**, the residual $r = y - \hat{y}$ is encoded with the 1-bit **Quantized
    Johnson–Lindenstrauss transform**: $m$ projection signs plus $\|r\|$, giving the
    unbiased estimator
    $\widehat{\langle q,r\rangle} = \sqrt{\pi/2}\,\frac{\|r\|}{m}\sum_i \mathrm{sign}\langle s_i,r\rangle\langle s_i,q\rangle$
-   that is added to the quantized score. This is *TurboQuant-IP*. The notebook measures
-   the shrinkage directly (regression slope of estimated vs. true scores < 1 without the
-   correction, ≈ 1.0 with it) at a budget of +1 bit/coordinate for $m = d$.
+   that is added to the quantized score. This is *TurboQuant-IP*, at +1 bit/coordinate
+   for $m = d$.
+
+**Measured, all three stages (this run):**
+
+- The derived Lloyd–Max codebooks recover the theoretical values (±0.80 at 1 bit —
+  exactly ±√(2/π), the half-normal mean; −1.52/−0.46/0.44/1.50 at 2 bits).
+- The optimal codebook repairs precisely the low-bit regime where a uniform grid fails.
+  Relative MSE on real K vectors:
+
+  | Bits | Uniform max-abs | Rot + uniform | Rot + Lloyd–Max |
+  |-----:|----------------:|--------------:|----------------:|
+  | 2 | 0.318 | 0.673 | **0.122** |
+  | 3 | 0.053 | 0.081 | **0.035** |
+  | 4 | 0.0126 | 0.0177 | **0.0094** |
+
+- The QJL residual removes the shrinkage bias, as promised. Regression slope of estimated
+  vs. true attention scores (1.0 = unbiased), layer-14 keys:
+
+  | Bits | MSE-only | + QJL residual |
+  |-----:|---------:|---------------:|
+  | 1 | 0.63 | **1.03** |
+  | 2 | 0.90 | **1.01** |
+  | 4 | 0.99 | **1.00** |
+
+- End-to-end, the proper codebook moves the 4-bit compressed-prefill generation from the
+  bare rotation's total collapse to near-coherent text (with occasional stumbles);
+  3 bits remains beyond reach for cache-only compression without finetuning.
 
 The section closes with what the production system adds on top (fused randomized
 Hadamard transforms, streaming per-row operation, true integer packing, asymmetric
