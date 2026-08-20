@@ -4,27 +4,53 @@ Hands-on benchmarks and experiments on the transformer key-value cache — the o
 that makes LLM inference fast, and the memory bottleneck that decides how many users one
 GPU can serve.
 
-Everything lives in a single annotated notebook,
-[`kv_cache_lab.ipynb`](kv_cache_lab.ipynb), and runs end-to-end on one CUDA GPU. The
-default configuration targets an 80 GB card with **Qwen2.5-7B** (fp16); a `SMALL_GPU`
-flag swaps in Qwen2.5-0.5B so every experiment also runs on laptop-class hardware.
+The story lives in one annotated notebook plus one standalone serving benchmark:
 
-## What's measured
+| File | What it does |
+|------|--------------|
+| [`kv_cache_lab.ipynb`](kv_cache_lab.ipynb) | The full narrative: decode-loop anatomy, latency benchmark, memory accounting, and the low-bit quantization study |
+| [`vllm_throughput.py`](vllm_throughput.py) | The vLLM batch-scaling benchmark, as its own module with a disk/VRAM preflight (see below for why it's separate) |
+
+Everything runs on one CUDA GPU. The default configuration targets an 80 GB card with
+**Qwen2.5-7B** (fp16); a `SMALL_GPU` flag swaps in Qwen2.5-0.5B so every experiment also
+runs on laptop-class hardware.
+
+## The story, section by section
 
 1. **Why uncached decoding is quadratic** — a from-scratch greedy decoder that shows each
    step re-running the entire prefix just to read one row of logits.
 2. **Latency benchmark** — per-token decode latency, cached vs. uncached, swept across
-   context lengths, timed with CUDA events.
+   context lengths, timed with CUDA events. *(figure: `latency_benchmark.png`)*
 3. **Memory accounting** — the closed-form cache-size formula, verified against the live
-   `past_key_values` tensors on the GPU, and translated into serving capacity
-   (max concurrent sequences per GPU).
-4. **Low-bit cache quantization** — why per-vector max-abs quantization breaks on the
-   outlier channels of real key vectors, and how incoherence processing (a random
-   orthogonal rotation before quantizing, as in QuIP / QuaRot / TurboQuant) fixes it:
-   reconstruction error, attention-score fidelity, and end-to-end generation from a
-   compressed cache.
+   `past_key_values` tensors on the GPU, and translated into serving capacity — max
+   concurrent sequences per GPU. *(figure: `memory_analysis.png`)*
+4. **Low-bit cache quantization** — the full arc:
+   - the outlier channels of real key vectors (up to ~100× the median magnitude), plotted
+     from a live forward pass *(figure: `outlier_channels.png`)*;
+   - the geometric fix — a random orthogonal rotation spreads outlier energy uniformly on
+     the sphere, drawn in 2-D and argued in high-D *(figure: `rotation_intuition.png`)*;
+   - a controlled synthetic benchmark: MSE vs. bit width for naive vs. rotated
+     quantization *(figure: `synthetic_mse.png`)*;
+   - the same comparison on the model's real K/V tensors;
+   - attention-score fidelity (score RMSE and total-variation distance of attention rows);
+   - end-to-end generation from a compressed prefill cache, sweeping 8 → 6 → 4 bits to
+     find each method's breaking point;
+   - what the surviving bit width (6) buys in serving capacity.
 5. **Throughput at scale** — vLLM batch-size scaling on the same model, showing what
    PagedAttention + continuous batching buy on top of the cache.
+   *(figure: `vllm_scaling.png`, produced by the script)*
+
+### Why vLLM is a separate module
+
+Two practical reasons, both learned the hard way:
+
+- **GPU memory.** `del model; torch.cuda.empty_cache()` inside a live Jupyter kernel does
+  not reliably hand every byte back to the driver, and vLLM pre-allocates ~90% of the
+  card at startup. A fresh process guarantees a clean GPU.
+- **Disk.** The vLLM install pulls several GB of wheels (CUDA kernels, compiled attention
+  backends). `vllm_throughput.py` runs a non-destructive preflight first — free-disk and
+  free-VRAM checks with suggested cleanups (`pip cache purge`,
+  `huggingface-cli delete-cache`) — instead of failing halfway through an install.
 
 ## Headline results
 
@@ -60,6 +86,7 @@ Key vectors carry outlier channels up to ~100× the median magnitude, which wrec
 low-bit quantization. Rotating each vector by a random orthogonal matrix before
 quantizing spreads that energy evenly:
 
+- ~10–20× lower reconstruction error on synthetic spiky vectors at every bit width
 - ~4.5–5.4× lower reconstruction error on real K vectors at 2–4 bits
 - at **6 bits**, naive quantization collapses generation into repetitive garbage while
   the rotated cache stays coherent — a 2.7× cache-size cut with no visible quality loss,
@@ -75,12 +102,19 @@ decode is memory-bandwidth-bound, not compute-bound.
 
 ```bash
 pip install -r requirements.txt
+
+# the notebook (sections 1-4)
 jupyter lab kv_cache_lab.ipynb
+
+# the serving benchmark (section 5) — run AFTER shutting down the notebook kernel
+pip install vllm
+python vllm_throughput.py
+python vllm_throughput.py --model Qwen/Qwen2.5-7B --batches 1 8 32 64 --max-tokens 200
 ```
 
-Sections 1–4 need `torch`, `transformers`, and a CUDA GPU. Section 5 additionally needs
-`vllm` (installed from within the notebook). On a GPU with less than ~40 GB, set
-`SMALL_GPU = True` in the config cell.
+The notebook needs `torch`, `transformers`, and a CUDA GPU. On a card with less than
+~40 GB, set `SMALL_GPU = True` in the config cell. The vLLM script preflights disk and
+VRAM before running and tells you exactly what to clean up if either is short.
 
 ## References
 
