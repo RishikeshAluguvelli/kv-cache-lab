@@ -77,8 +77,33 @@ compressed prefill cache finds each method's breaking point:
 rotated cache. That is a 2.7× cache-size cut with no visible quality loss — i.e. **585 →
 1,560 concurrent sequences** at 2K context on the same GPU. At 4 bits a bare rotation is
 no longer sufficient (both methods sit one step from collapse, and outcomes are prompt-
-and seed-sensitive) — which is exactly why the production methods add Hadamard structure,
-per-group scales, and residual quantization on top.
+and seed-sensitive) — which is exactly why the production methods add more machinery.
+
+### The exact TurboQuant algorithm (§4.7)
+
+The notebook then implements the full three-stage recipe from the TurboQuant paper, not
+just the rotation:
+
+1. **Randomize** — $y = Rx$ with a random orthogonal transform, making the coordinates of
+   any input vector approximately i.i.d. Gaussian;
+2. **Quantize optimally for that known distribution** — a per-coordinate **Lloyd–Max
+   codebook for N(0,1)** (codewords = conditional means; the notebook derives them and
+   recovers the theoretical values, e.g. ±0.798 at 1 bit), scaled by the stored per-vector
+   norm. This is *TurboQuant-MSE*, the paper's **value** quantizer — and it repairs the
+   1–3-bit regime where a uniform grid fails;
+3. **Debias inner products with a QJL residual sketch** — MSE-optimal dequantization is a
+   conditional mean, which *shrinks* every attention logit ⟨q, k̂⟩ toward zero. For
+   **keys**, the residual $r = y - \hat{y}$ is encoded with the 1-bit **Quantized
+   Johnson–Lindenstrauss transform**: $m$ projection signs plus $\|r\|$, giving the
+   unbiased estimator
+   $\widehat{\langle q,r\rangle} = \sqrt{\pi/2}\,\frac{\|r\|}{m}\sum_i \mathrm{sign}\langle s_i,r\rangle\langle s_i,q\rangle$
+   that is added to the quantized score. This is *TurboQuant-IP*. The notebook measures
+   the shrinkage directly (regression slope of estimated vs. true scores < 1 without the
+   correction, ≈ 1.0 with it) at a budget of +1 bit/coordinate for $m = d$.
+
+The section closes with what the production system adds on top (fused randomized
+Hadamard transforms, streaming per-row operation, true integer packing, asymmetric
+full-precision queries).
 
 ## 4 · Throughput at scale: vLLM (separate module)
 
@@ -131,4 +156,5 @@ script preflights disk and VRAM and tells you exactly what to clean up if either
 - Ashkboos et al., *QuaRot* — [arXiv:2404.00456](https://arxiv.org/abs/2404.00456)
 - Gu et al., *When Attention Sink Emerges* — [arXiv:2404.10171](https://arxiv.org/abs/2404.10171)
 - DeepSeek-AI, *DeepSeek-V2 (Multi-head Latent Attention)* — [arXiv:2405.04434](https://arxiv.org/abs/2405.04434)
+- Zandieh et al., *QJL: 1-Bit Quantized JL Transform for KV Cache Quantization with Zero Overhead* — [arXiv:2406.03482](https://arxiv.org/abs/2406.03482)
 - Zandieh et al., *TurboQuant* — [arXiv:2504.19874](https://arxiv.org/abs/2504.19874)
